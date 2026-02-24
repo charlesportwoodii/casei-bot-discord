@@ -1,0 +1,152 @@
+[
+  {
+    "id": 1,
+    "topic": "aternos",
+    "question": "Does this work with Aternos?",
+    "answer": "No — Aternos does not allow the installation of custom server software or plugins. You need a hosting provider that gives you full server access.",
+    "url": "https://discord.com/channels/1158951318166183936/1466981979718418684",
+    "keywords": ["aternos", "aternos server", "aternos hosting"],
+    "variations": [
+      "is it possible on aternos?",
+      "do I add my aterno?",
+      "Can I use it on aternos?",
+      "how bout tin aternos?",
+      "does it work for aternos?",
+      "will this run on aternos server",
+      "aternos compatible?",
+      "can i put this on my aternos",
+      "does this work with aternos?",
+      "can I install this on aternos",
+      "how to install this on my aternos server"
+    ]
+  },
+  {
+    "id": 2,
+    "topic": "install",
+    "question": "How do I install this on my server?",
+    "answer": "Check out the installation tutorial video and refer to the documentation in Github!",
+    "url": "https://discord.com/channels/1158951318166183936/1467256741103407323",
+    "keywords": ["install", "setup", "download", "tutorial", "server setup"],
+    "variations": [
+      "how do I install this on my server?",
+      "how to install this on my server",
+      "can you show me how to install this on my server?",
+      "installation instructions for this on my server",
+      "how do I set this up on my server?",
+      "what are the steps to install this on my server?",
+      "Hello i dont understand how to Install the voice chat if someone can help me i will not refuses"
+    ]
+  },
+  {
+    "id": 3,
+    "topic": "realms",
+    "question": "Does this work with Realms or Multiplayer Servers?",
+    "answer": "Bedrock Voice Chat currently does not support Minecraft Realms or Multiplayer Servers. You will need to use a dedicated server or hosting provider that supports Bedrock Voice Chat.",
+    "url": "https://discord.com/channels/1158951318166183936/1466980955876098141",
+    "keywords": ["realms", "realm", "realm server", "multiplayer", "featured server", "featured servers"],
+    "variations": [
+      "does this work with realms?",
+      "can I use this on realms?",
+      "is there a realms version?",
+      "will this work on my realm server?",
+      "does it support realms?",
+      "can I use this with my realm?",
+      "how do I get this working on realms?",
+      "does this work with multiplayer servers?",
+      "can I use this on multiplayer servers?",
+      "Alay talked about servers etc but does it works in realms or just..worlds?",
+      "Hey alaydriem is the voice chat compatible with realms and when the host or no players in the realm is the mod still gonna work?",
+      "i have a question could i use the Bedrock Voice Chat on realm server? or it just only work on dedicated server?",
+      "Is it available for realms yet",
+      "Do we know if this mod works for realms or not?",
+      "Does it work for realms ?",
+      "Hi, sorry for asking such a simple question but, does this work on realms ?",
+      "Hey owner of the voice chat can I have some questions? Here are the questions Is it compatible with realm? Is it gonna still work if the host or owner left?",
+      "Is there a way to put this on a realms server ?",
+      "Can I put this on my realm?"
+    ]
+  },
+  {
+    "id": 4,
+    "topic": "geyser",
+    "question": "Does this work with Geyser?",
+    "answer": "Yes, see the following FAQ document for more details on Java server + Geyser Support",
+    "url": "https://discord.com/channels/1158951318166183936/1466981435457011916",
+    "keywords": ["geyser", "geysermc", "java server", "fabric", "spigot", "paper", "java crossplay"],
+    "variations": [
+      "and I js wanna know if the vc thing works on Geyser servers",
+      "does the proximity chat work with geyser servers?",
+      "Its a Fabric Geyser server",
+      "Wait if I add the plugin to a server with geyser and simple voice, would that work?",
+      "One more last question sorry. Is this mod working for geyser? There's a civilization server that have simple voice chat on Java can the bedrock players talk with them? With this mod or it's only for bedrock servers"
+    ]
+  },
+  {
+    "id": 5,
+    "topic": "simple-voice-chat",
+    "question": "Does Bedrock Voice Chat integrate with Simple Voice Chat?",
+    "answer": "No, Bedrock Voice Chat is a separate voice chat solution for Minecraft Bedrock Edition and does not integrate with Simple Voice Chat, which is a voice chat mod for Minecraft Java Edition.",
+    "url": "https://discord.com/channels/1158951318166183936/1466981617384820800",
+    "keywords": ["simple voice chat", "svc", "simple voice", "java voice chat", "voice chat mod"],
+    "variations": []
+  },
+  {
+    "id": 6,
+    "topic": "login-url",
+    "question": "What is my Login URL?",
+    "answer": "Your login URL is the URL of Bedrock Voice Chat Server NOT your Minecraft Server, Aternos Server, Nodecraft Server, or Game Server Address.",
+    "url": "https://discord.com/channels/1158951318166183936/1466983278174146680",
+    "keywords": ["login", "login url", "url", "address", "connect", "connection url", "server address", "nodecraft"],
+    "variations": [
+      "what is my url?",
+      "what is my login url?",
+      "what do I put here for the login url?"
+    ]
+  },
+  {
+    "id": 7,
+    "topic": "casei",
+    "question": "Casei can you help me?",
+    "answer": "I'm here and ready to help (or at least try)! I can help with questions about farm recommendations, and general information for bedrock voice chat!",
+    "url": "",
+    "keywords": ["casei", "casie", "bot", "help me"],
+    "variations": [
+      "casei can you help me?",
+      "casie can you help me?"
+    ]
+  },
+  {
+    "id": 8,
+    "topic": "ios",
+    "question": "Is Bedrock Voice Chat available on iOS?",
+    "answer": "See the following FAQ entry for the iOS app.",
+    "url": "https://discord.com/channels/1158951318166183936/1466979760189079706",
+    "keywords": ["ios", "iphone", "ipad", "apple", "app store"],
+    "variations": [
+      "Hello is the voice chat for iOS available?",
+      "Where to get on iOS?",
+      "is the iOS version released?",
+      "Is this mod available on ios?",
+      "can I use this on my iPhone?",
+      "is there an iOS app?",
+      "does this work on iPad?"
+    ]
+  },
+  {
+    "id": 9,
+    "topic": "android",
+    "question": "Is Bedrock Voice Chat available on Android?",
+    "answer": "Yes! The Android app is available — check the announcements channel for download links and the latest updates.",
+    "url": "https://discord.com/channels/1158951318166183936/1466978195797704918",
+    "keywords": ["android", "mobile", "phone", "tablet", "apk", "google play"],
+    "variations": [
+      "Where to get Android?",
+      "How do I get the Android App?",
+      "Can anyone tell me how to download mod for mcbe on Android?",
+      "is there an android version?",
+      "does this work on android?",
+      "where can I download the android app?",
+      "is there a mobile version?"
+    ]
+  }
+]
