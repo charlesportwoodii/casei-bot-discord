@@ -1,0 +1,6 @@
+target/
+wiki/
+.env
+*.db
+.git/
+.github/
