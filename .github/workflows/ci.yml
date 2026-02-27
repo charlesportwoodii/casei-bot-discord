@@ -5,7 +5,7 @@ on:
     branches: [master]
 
 env:
-  IMAGE: ghcr.io/alaydrie/casei-discord-bot
+  IMAGE: ghcr.io/charlesportwoodii/casei-bot-discord
 
 jobs:
   build-and-push:
