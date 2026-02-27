@@ -15,7 +15,7 @@ pub async fn run() {
         &state.wiki_path,
         &state.wiki_base_url,
         &state.http,
-        &state.together_api_key,
+        &state.ollama_url,
         &state.embedding_model,
         &state.db,
     )

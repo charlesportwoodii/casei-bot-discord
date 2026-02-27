@@ -8,10 +8,10 @@ pub async fn run_ingest(
     wiki_path: &str,
     no_pull: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let together_api_key =
-        std::env::var("TOGETHER_API_KEY").expect("TOGETHER_API_KEY not set");
-    let embedding_model = std::env::var("TOGETHER_EMBEDDING_MODEL")
-        .unwrap_or_else(|_| "BAAI/bge-large-en-v1.5".into());
+    let ollama_url = std::env::var("OLLAMA_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+    let embedding_model = std::env::var("OLLAMA_EMBEDDING_MODEL")
+        .unwrap_or_else(|_| "qwen3-embedding:8b".into());
     let db_path =
         std::env::var("DB_PATH").unwrap_or_else(|_| "data/casei.db".into());
     let wiki_base_url = std::env::var("WIKI_BASE_URL").unwrap_or_else(|_| {
@@ -46,7 +46,7 @@ pub async fn run_ingest(
     let db = std::sync::Mutex::new(db_conn);
     let http = HttpClient::new();
 
-    ingest_wiki(wiki_path, &wiki_base_url, &http, &together_api_key, &embedding_model, &db).await
+    ingest_wiki(wiki_path, &wiki_base_url, &http, &ollama_url, &embedding_model, &db).await
 }
 
 /// Core ingestion logic: parse wiki, chunk, embed, store.
@@ -54,7 +54,7 @@ pub async fn ingest_wiki(
     wiki_path: &str,
     wiki_base_url: &str,
     http: &HttpClient,
-    together_api_key: &str,
+    ollama_url: &str,
     embedding_model: &str,
     db: &std::sync::Mutex<rusqlite::Connection>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -126,7 +126,7 @@ pub async fn ingest_wiki(
             );
 
             let embeddings =
-                together::embed_texts(http, together_api_key, embedding_model, batch).await?;
+                together::embed_texts(http, ollama_url, embedding_model, batch).await?;
             all_embeddings.extend(embeddings);
         }
 

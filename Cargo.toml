@@ -25,8 +25,8 @@ redis = { version = "0.27", features = ["tokio-comp", "streams"] }
 # SQLite
 rusqlite = { version = "0.31", features = ["bundled"] }
 
-# YAML frontmatter parsing
-yaml-front-matter = "0.1"
+# YAML parsing (for metadata in wiki files)
+serde_yaml = "0.9"
 
 # CLI
 clap = { version = "4", features = ["derive"] }

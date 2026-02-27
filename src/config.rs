@@ -14,9 +14,11 @@ pub struct BotConfig {
 }
 
 pub struct AppState {
-    // Together.ai
+    // Together.ai (generation)
     pub together_api_key: String,
     pub generation_model: String,
+    // Ollama (embeddings)
+    pub ollama_url: String,
     pub embedding_model: String,
     // Discord
     pub bot_user_id: AtomicU64,
@@ -88,7 +90,8 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
 pub async fn build_state() -> std::sync::Arc<AppState> {
     let together_api_key = env::var("TOGETHER_API_KEY").expect("TOGETHER_API_KEY not set");
     let generation_model = env_or("TOGETHER_GENERATION_MODEL", "Qwen/Qwen2.5-7B-Instruct-Turbo");
-    let embedding_model = env_or("TOGETHER_EMBEDDING_MODEL", "BAAI/bge-large-en-v1.5");
+    let ollama_url = env_or("OLLAMA_URL", "http://127.0.0.1:11434");
+    let embedding_model = env_or("OLLAMA_EMBEDDING_MODEL", "qwen3-embedding:8b");
 
     let redis_url = env_or("REDIS_URL", "redis://127.0.0.1:6379/0");
     let cooldown_secs: u64 = env_parse("COOLDOWN_SECONDS", 120);
@@ -108,8 +111,8 @@ pub async fn build_state() -> std::sync::Arc<AppState> {
         .ok()
         .and_then(|s| s.parse().ok());
 
-    let similarity_threshold: f64 = env_parse("SIMILARITY_THRESHOLD", 0.45);
-    let review_threshold: f64 = env_parse("REVIEW_THRESHOLD", 0.30);
+    let similarity_threshold: f64 = env_parse("SIMILARITY_THRESHOLD", 0.55);
+    let review_threshold: f64 = env_parse("REVIEW_THRESHOLD", 0.40);
     let generation_confidence_threshold: f64 = env_parse("GENERATION_CONFIDENCE_THRESHOLD", 0.7);
 
     let wiki_path = env_or("WIKI_PATH", "wiki");
@@ -154,8 +157,8 @@ pub async fn build_state() -> std::sync::Arc<AppState> {
             ignore_channels: Vec::new(),
         });
 
-    info!("Generation model: {generation_model}");
-    info!("Embedding model: {embedding_model}");
+    info!("Generation model: {generation_model} (Together.ai)");
+    info!("Embedding model: {embedding_model} (Ollama @ {ollama_url})");
     info!("Similarity threshold: {similarity_threshold} | Review threshold: {review_threshold}");
     info!("Generation confidence threshold: {generation_confidence_threshold}");
     info!("Cooldown: {cooldown_secs}s");
@@ -164,6 +167,7 @@ pub async fn build_state() -> std::sync::Arc<AppState> {
     std::sync::Arc::new(AppState {
         together_api_key,
         generation_model,
+        ollama_url,
         embedding_model,
         bot_user_id: AtomicU64::new(0),
         owner_user_id,

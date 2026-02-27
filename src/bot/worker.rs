@@ -127,6 +127,12 @@ async fn process_message(
         re2.replace_all(&stripped, "").trim().to_string()
     };
 
+    // ── Owner ping: ALWAYS timeout + send message, regardless of RAG ──
+    if owner_pinged {
+        info!("Owner pinged by user {author_id} — timing out and sending warning");
+        timeout_user(ctx, state, author_id, guild_id).await;
+    }
+
     info!("RAG query: \"{}\"", &clean_content[..clean_content.len().min(80)]);
 
     // Run the RAG pipeline
@@ -148,11 +154,6 @@ async fn process_message(
             }
             if owner_pinged {
                 reply.push_str(&format!("\n\n{}", state.owner_ping_message));
-            }
-
-            // Timeout owner-pinger
-            if owner_pinged {
-                timeout_user(ctx, state, author_id, guild_id).await;
             }
 
             // Send reply
@@ -203,17 +204,21 @@ async fn process_message(
             llm_message,
             llm_raw_response,
         }) => {
-            // If mentioned, always send a fallback
-            if mentioned {
-                let mut fallback = "I'm not sure about that one! Maybe someone else can help, or try rephrasing your question.".to_string();
-                if owner_pinged {
-                    fallback.push_str(&format!("\n\n{}", state.owner_ping_message));
-                    timeout_user(ctx, state, author_id, guild_id).await;
-                }
+            // If owner was pinged but RAG had no answer, still send the ping warning
+            if owner_pinged {
                 chan.send_message(
                     &ctx.http,
                     serenity::builder::CreateMessage::new()
-                        .content(&fallback)
+                        .content(&state.owner_ping_message)
+                        .reference_message((chan, msg_id)),
+                )
+                .await?;
+            } else if mentioned {
+                // Bot was @mentioned but no relevant answer
+                chan.send_message(
+                    &ctx.http,
+                    serenity::builder::CreateMessage::new()
+                        .content("I'm not sure about that one! Maybe someone else can help, or try rephrasing your question.")
                         .reference_message((chan, msg_id)),
                 )
                 .await?;

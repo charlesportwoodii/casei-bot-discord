@@ -147,12 +147,55 @@ pub fn parse_wiki_dir(wiki_path: &str, wiki_base_url: &str) -> Vec<WikiChunk> {
     chunks
 }
 
-/// Parse YAML frontmatter from a markdown file.
+/// Parse metadata from a markdown file.
+/// Supports two formats:
+/// 1. HTML comment block (preferred, invisible on GitHub):
+///    `<!-- metadata\n{yaml}\n-->`
+/// 2. Legacy YAML frontmatter at top of file:
+///    `---\n{yaml}\n---`
 fn parse_frontmatter(content: &str) -> (WikiFrontmatter, String) {
-    match yaml_front_matter::YamlFrontMatter::parse::<WikiFrontmatter>(content) {
-        Ok(doc) => (doc.metadata, doc.content),
-        Err(_) => (WikiFrontmatter::default(), content.to_string()),
+    // Format 1: HTML comment metadata (can be anywhere, typically at bottom)
+    let marker = "<!-- metadata";
+    if let Some(start) = content.find(marker) {
+        let yaml_start = start + marker.len();
+        if let Some(end_offset) = content[yaml_start..].find("-->") {
+            let yaml_str = &content[yaml_start..yaml_start + end_offset];
+            let before = content[..start].trim_end();
+            let after = content[yaml_start + end_offset + 3..].trim();
+            let body = if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before}\n{after}")
+            };
+
+            match serde_yaml::from_str::<WikiFrontmatter>(yaml_str) {
+                Ok(fm) => return (fm, body),
+                Err(e) => {
+                    warn!("Failed to parse metadata YAML: {e}");
+                }
+            }
+        }
     }
+
+    // Format 2: Legacy YAML frontmatter at top (---\n...\n---)
+    if content.starts_with("---\n") || content.starts_with("---\r\n") {
+        let search_from = if content.starts_with("---\r\n") { 5 } else { 4 };
+        if let Some(end_offset) = content[search_from..].find("\n---") {
+            let yaml_str = &content[search_from..search_from + end_offset];
+            let body_start = search_from + end_offset + 4;
+            // Skip optional \r\n or \n after closing ---
+            let body = content[body_start..].trim_start_matches('\r').trim_start_matches('\n');
+
+            match serde_yaml::from_str::<WikiFrontmatter>(yaml_str) {
+                Ok(fm) => return (fm, body.to_string()),
+                Err(e) => {
+                    warn!("Failed to parse frontmatter YAML: {e}");
+                }
+            }
+        }
+    }
+
+    (WikiFrontmatter::default(), content.to_string())
 }
 
 /// Split markdown content by ## headings.

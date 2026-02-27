@@ -3,15 +3,14 @@ use serde::Deserialize;
 use std::time::Duration;
 use tracing::info;
 
-#[derive(Debug, Deserialize)]
-struct EmbeddingResponse {
-    data: Vec<EmbeddingData>,
-}
+// ─── Ollama Embeddings ───────────────────────────────────
 
 #[derive(Debug, Deserialize)]
-struct EmbeddingData {
-    embedding: Vec<f32>,
+struct OllamaEmbedResponse {
+    embeddings: Vec<Vec<f32>>,
 }
+
+// ─── Together.ai Chat ────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
@@ -28,10 +27,10 @@ struct ChatMessage {
     content: String,
 }
 
-/// Embed a batch of texts via Together.ai embeddings API.
+/// Embed a batch of texts via Ollama /api/embed endpoint.
 pub async fn embed_texts(
     http: &HttpClient,
-    api_key: &str,
+    ollama_url: &str,
     model: &str,
     texts: &[String],
 ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -45,31 +44,30 @@ pub async fn embed_texts(
     });
 
     let resp = http
-        .post("https://api.together.xyz/v1/embeddings")
-        .header("Authorization", format!("Bearer {api_key}"))
+        .post(format!("{ollama_url}/api/embed"))
         .json(&body)
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
         .send()
         .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Together embeddings API error {status}: {body}").into());
+        return Err(format!("Ollama embed API error {status}: {body}").into());
     }
 
-    let embedding_resp: EmbeddingResponse = resp.json().await?;
-    Ok(embedding_resp.data.into_iter().map(|d| d.embedding).collect())
+    let embed_resp: OllamaEmbedResponse = resp.json().await?;
+    Ok(embed_resp.embeddings)
 }
 
-/// Embed a single text.
+/// Embed a single text via Ollama.
 pub async fn embed_single(
     http: &HttpClient,
-    api_key: &str,
+    ollama_url: &str,
     model: &str,
     text: &str,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-    let results = embed_texts(http, api_key, model, &[text.to_string()]).await?;
+    let results = embed_texts(http, ollama_url, model, &[text.to_string()]).await?;
     results
         .into_iter()
         .next()

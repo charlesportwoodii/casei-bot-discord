@@ -41,10 +41,10 @@ pub async fn answer_question(
     question: &str,
     mentioned: bool,
 ) -> Result<RagResult, Box<dyn std::error::Error + Send + Sync>> {
-    // 1. Embed the question
+    // 1. Embed the question via Ollama
     let query_embedding = together::embed_single(
         &state.http,
-        &state.together_api_key,
+        &state.ollama_url,
         &state.embedding_model,
         question,
     )
@@ -55,15 +55,14 @@ pub async fn answer_question(
     let top_similarity = results.first().map(|(_, sim)| *sim as f64).unwrap_or(0.0);
     let chunks_retrieved = results.len() as i32;
 
-    info!(
-        "Vector search: {} results, top similarity: {:.3}",
-        chunks_retrieved, top_similarity
-    );
+    // Log all retrieved chunks with scores
+    let matched_summary = format_matched_chunks(&results);
+    info!("Vector search: {} results\n{}", chunks_retrieved, matched_summary);
 
     // 3. Gate 1: Similarity threshold
     if !mentioned {
         if top_similarity < state.review_threshold {
-            info!("Below review threshold ({:.3} < {:.3}), silently ignoring", top_similarity, state.review_threshold);
+            info!("GATE: similarity_low ({:.3} < review {:.3})", top_similarity, state.review_threshold);
             return Ok(RagResult::NoResponse {
                 gate_reason: "similarity_low".to_string(),
                 top_similarity: Some(top_similarity),
@@ -71,12 +70,12 @@ pub async fn answer_question(
                 llm_confidence: None,
                 llm_response_intent: None,
                 llm_message: None,
-                llm_raw_response: None,
+                llm_raw_response: Some(matched_summary),
             });
         }
 
         if top_similarity < state.similarity_threshold {
-            info!("Below similarity threshold ({:.3} < {:.3}), logging for review", top_similarity, state.similarity_threshold);
+            info!("GATE: similarity_review ({:.3} < threshold {:.3})", top_similarity, state.similarity_threshold);
             return Ok(RagResult::NoResponse {
                 gate_reason: "similarity_review".to_string(),
                 top_similarity: Some(top_similarity),
@@ -84,7 +83,7 @@ pub async fn answer_question(
                 llm_confidence: None,
                 llm_response_intent: None,
                 llm_message: None,
-                llm_raw_response: None,
+                llm_raw_response: Some(matched_summary),
             });
         }
     }
@@ -182,22 +181,15 @@ pub async fn answer_question(
 }
 
 fn build_system_prompt() -> String {
-    r#"You are Casei, a helpful assistant for the Bedrock Voice Chat Discord server.
-
-Rules:
-- Answer based ONLY on the provided context.
-- If the context does not fully answer the question or is not relevant, set response-intent to false.
-- Keep answers concise and Discord-friendly (under 1800 characters).
-- Use Discord markdown formatting where helpful.
-- Do not include source URLs in your message — they will be appended automatically.
-
-You MUST respond with valid JSON in this exact format (no other text):
-{
-    "confidence": <float 0.0 to 1.0>,
-    "message": "<your response or empty string>",
-    "response-intent": <true or false>
-}"#
-    .to_string()
+    let path = std::env::var("SYSTEM_PROMPT_PATH")
+        .unwrap_or_else(|_| "config/system_prompt.txt".into());
+    match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) => {
+            tracing::error!("Failed to read system prompt from '{path}': {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn build_context(chunks: &[&(ChunkRow, f32)]) -> String {
@@ -221,14 +213,14 @@ fn format_source_links(chunks: &[&(ChunkRow, f32)]) -> String {
         if let Ok(see_also) = serde_json::from_str::<Vec<SeeAlso>>(&chunk.see_also_json) {
             for sa in see_also {
                 if seen_urls.insert(sa.url.clone()) {
-                    links.push(format!("  {}: {}", sa.label, sa.url));
+                    links.push(format!("  {}: <{}>", sa.label, sa.url));
                 }
             }
         }
 
         // Add wiki source URL
         if seen_urls.insert(chunk.source_url.clone()) {
-            links.push(format!("  Wiki: {}", chunk.source_url));
+            links.push(format!("  Wiki: <{}>", chunk.source_url));
         }
     }
 
@@ -237,4 +229,23 @@ fn format_source_links(chunks: &[&(ChunkRow, f32)]) -> String {
     } else {
         format!("**Sources:**\n{}", links.join("\n"))
     }
+}
+
+fn format_matched_chunks(results: &[(ChunkRow, f32)]) -> String {
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, (chunk, sim))| {
+            let section = chunk.section.as_deref().unwrap_or("—");
+            format!(
+                "  #{}: {:.3} | {} > {} [{}]",
+                i + 1,
+                sim,
+                chunk.page_title,
+                section,
+                chunk.source_url
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
