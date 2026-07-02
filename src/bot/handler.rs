@@ -1,9 +1,9 @@
 use crate::config::AppStateKey;
 use serenity::async_trait;
-use serenity::model::channel::Message;
+use serenity::model::channel::{Message, Reaction, ReactionType};
 use serenity::model::gateway::Ready;
 use serenity::prelude::*;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub struct Handler;
 
@@ -37,39 +37,120 @@ impl EventHandler for Handler {
 
         let data = ctx.data.read().await;
         let state = data.get::<AppStateKey>().unwrap().clone();
+        drop(data);
 
-        let bot_id = state
-            .bot_user_id
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let bot_id = state.bot_user_id.load(std::sync::atomic::Ordering::Relaxed);
         let mentioned = bot_id != 0 && msg.mentions.iter().any(|u| u.id.get() == bot_id);
-
-        if msg.content.trim().len() < 10 && !mentioned {
-            return;
-        }
-
-        if state.ignore_channels.contains(&msg.channel_id.get()) && !mentioned {
-            return;
-        }
-
-        info!(
-            "MSG [#{} @{}]: {}",
-            msg.channel_id.get(),
-            msg.author.name,
-            &msg.content[..msg.content.len().min(100)]
-        );
-
         let owner_pinged = state
             .owner_user_id
             .map(|oid| msg.mentions.iter().any(|u| u.id.get() == oid))
             .unwrap_or(false);
 
-        let mut conn = state.redis.clone();
+        // Summon-only: ambient chatter never enters the pipeline. The only
+        // non-summon trigger is owner-ping protection.
+        if !mentioned && !owner_pinged {
+            return;
+        }
 
-        if let Err(e) = enqueue_message(&mut conn, &msg, mentioned, owner_pinged).await {
+        if state.ignore_channels.contains(&msg.channel_id.get()) {
+            return;
+        }
+
+        let trigger = if mentioned { "mention" } else { "owner_ping" };
+        let preview: String = msg.content.chars().take(100).collect();
+        info!(
+            "MSG [#{} @{} trigger={trigger}]: {preview}",
+            msg.channel_id.get(),
+            msg.author.name,
+        );
+
+        let mut conn = state.redis.clone();
+        if let Err(e) = enqueue_message(&mut conn, &msg, trigger, owner_pinged).await {
             error!("Failed to enqueue: {e}");
         } else {
             info!("Enqueued message {}", msg.id.get());
         }
+    }
+
+    async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
+        let data = ctx.data.read().await;
+        let state = data.get::<AppStateKey>().unwrap().clone();
+        drop(data);
+
+        // Only the configured summon emoji triggers anything.
+        let Some(cfg_emoji) = state.react_emoji_id else {
+            return;
+        };
+        let is_summon_emoji = matches!(
+            &reaction.emoji,
+            ReactionType::Custom { id, .. } if id.get() == cfg_emoji
+        );
+        if !is_summon_emoji {
+            return;
+        }
+
+        // Ignore the bot's own ack reactions.
+        let bot_id = state.bot_user_id.load(std::sync::atomic::Ordering::Relaxed);
+        if reaction.user_id.map(|u| u.get()) == Some(bot_id) {
+            return;
+        }
+
+        if state.ignore_channels.contains(&reaction.channel_id.get()) {
+            return;
+        }
+
+        // Answer each message at most once, however many people react.
+        let mut conn = state.redis.clone();
+        let dedupe_key = format!("faqbot:reacted:{}", reaction.message_id.get());
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(&dedupe_key)
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(86400)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        if claimed.is_none() {
+            return;
+        }
+
+        let msg = match reaction.message(&ctx.http).await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(
+                    "Failed to fetch reacted message {}: {e}",
+                    reaction.message_id.get()
+                );
+                release_dedupe(&mut conn, &dedupe_key).await;
+                return;
+            }
+        };
+        if msg.author.bot || msg.content.trim().is_empty() {
+            return;
+        }
+
+        info!(
+            "REACTION summon [#{}] msg {} by {:?}",
+            reaction.channel_id.get(),
+            msg.id.get(),
+            reaction.user_id
+        );
+
+        if let Err(e) = enqueue_message(&mut conn, &msg, "reaction", false).await {
+            error!("Failed to enqueue reaction summon: {e}");
+            release_dedupe(&mut conn, &dedupe_key).await;
+        }
+    }
+}
+
+/// Release a claimed dedupe key so a transient failure doesn't permanently
+/// swallow the summon.
+async fn release_dedupe(conn: &mut redis::aio::MultiplexedConnection, key: &str) {
+    let released: Result<(), redis::RedisError> =
+        redis::cmd("DEL").arg(key).query_async(conn).await;
+    if let Err(e) = released {
+        warn!("Failed to release dedupe key {key}: {e}");
     }
 }
 
@@ -78,7 +159,7 @@ const STREAM: &str = "faqbot:messages";
 async fn enqueue_message(
     conn: &mut redis::aio::MultiplexedConnection,
     msg: &Message,
-    mentioned: bool,
+    trigger: &str,
     owner_pinged: bool,
 ) -> Result<(), redis::RedisError> {
     let guild = msg
@@ -101,8 +182,8 @@ async fn enqueue_message(
         .arg(msg.id.get().to_string())
         .arg("guild_id")
         .arg(guild)
-        .arg("mentioned")
-        .arg(if mentioned { "1" } else { "0" })
+        .arg("trigger")
+        .arg(trigger)
         .arg("owner_pinged")
         .arg(if owner_pinged { "1" } else { "0" })
         .query_async(conn)

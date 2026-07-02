@@ -8,8 +8,6 @@ pub struct WikiFrontmatter {
     pub title: Option<String>,
     pub topic: Option<String>,
     #[serde(default)]
-    pub tags: Option<String>,
-    #[serde(default)]
     pub see_also: Vec<SeeAlso>,
 }
 
@@ -41,10 +39,7 @@ fn title_from_filename(filename: &str) -> String {
 
 /// Construct the embedding input text with metadata context.
 pub fn embedding_text(chunk: &WikiChunk) -> String {
-    let section = chunk
-        .section
-        .as_deref()
-        .unwrap_or("Overview");
+    let section = chunk.section.as_deref().unwrap_or("Overview");
     let topic = chunk.topic.as_deref().unwrap_or("general");
     format!(
         "Title: {}\nSection: {}\nTopic: {}\n\n{}",
@@ -65,11 +60,7 @@ pub fn parse_wiki_dir(wiki_path: &str, wiki_base_url: &str) -> Vec<WikiChunk> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .expect("Failed to read wiki directory")
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|ext| ext == "md")
-        })
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
         .collect();
     entries.sort_by_key(|e| e.file_name());
 
@@ -184,7 +175,9 @@ fn parse_frontmatter(content: &str) -> (WikiFrontmatter, String) {
             let yaml_str = &content[search_from..search_from + end_offset];
             let body_start = search_from + end_offset + 4;
             // Skip optional \r\n or \n after closing ---
-            let body = content[body_start..].trim_start_matches('\r').trim_start_matches('\n');
+            let body = content[body_start..]
+                .trim_start_matches('\r')
+                .trim_start_matches('\n');
 
             match serde_yaml::from_str::<WikiFrontmatter>(yaml_str) {
                 Ok(fm) => return (fm, body.to_string()),

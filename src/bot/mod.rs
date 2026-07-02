@@ -15,7 +15,8 @@ pub async fn run() {
         &state.wiki_path,
         &state.wiki_base_url,
         &state.http,
-        &state.ollama_url,
+        &state.do_base_url,
+        &state.do_api_key,
         &state.embedding_model,
         &state.db,
     )
@@ -34,10 +35,10 @@ pub async fn run() {
         periodic_ingest(ingest_state).await;
     });
 
-    let token =
-        std::env::var("DISCORD_BOT_TOKEN").expect("DISCORD_BOT_TOKEN not set");
+    let token = std::env::var("DISCORD_BOT_TOKEN").expect("DISCORD_BOT_TOKEN not set");
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::MESSAGE_CONTENT;
 
     let mut client = Client::builder(&token, intents)
@@ -91,7 +92,8 @@ async fn periodic_ingest(state: Arc<config::AppState>) {
             &state.wiki_path,
             &state.wiki_base_url,
             &state.http,
-            &state.together_api_key,
+            &state.do_base_url,
+            &state.do_api_key,
             &state.embedding_model,
             &state.db,
         )

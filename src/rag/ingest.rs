@@ -1,4 +1,4 @@
-use crate::{db, together, wiki};
+use crate::{db, inference, wiki};
 use reqwest::Client as HttpClient;
 use sha2::{Digest, Sha256};
 use tracing::{error, info};
@@ -8,15 +8,14 @@ pub async fn run_ingest(
     wiki_path: &str,
     no_pull: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ollama_url = std::env::var("OLLAMA_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:11434".into());
-    let embedding_model = std::env::var("OLLAMA_EMBEDDING_MODEL")
-        .unwrap_or_else(|_| "qwen3-embedding:8b".into());
-    let db_path =
-        std::env::var("DB_PATH").unwrap_or_else(|_| "data/casei.db".into());
-    let wiki_base_url = std::env::var("WIKI_BASE_URL").unwrap_or_else(|_| {
-        "https://github.com/Alaydriem/bedrock-voice-chat/wiki".into()
-    });
+    let api_key = std::env::var("DO_INFERENCE_API_KEY").expect("DO_INFERENCE_API_KEY not set");
+    let base_url = std::env::var("DO_INFERENCE_BASE_URL")
+        .unwrap_or_else(|_| "https://inference.do-ai.run/v1".into());
+    let embedding_model =
+        std::env::var("EMBEDDING_MODEL").unwrap_or_else(|_| "qwen3-embedding-0.6b".into());
+    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "data/casei.db".into());
+    let wiki_base_url = std::env::var("WIKI_BASE_URL")
+        .unwrap_or_else(|_| "https://github.com/Alaydriem/bedrock-voice-chat/wiki".into());
 
     // Ensure data dir
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
@@ -46,7 +45,16 @@ pub async fn run_ingest(
     let db = std::sync::Mutex::new(db_conn);
     let http = HttpClient::new();
 
-    ingest_wiki(wiki_path, &wiki_base_url, &http, &ollama_url, &embedding_model, &db).await
+    ingest_wiki(
+        wiki_path,
+        &wiki_base_url,
+        &http,
+        &base_url,
+        &api_key,
+        &embedding_model,
+        &db,
+    )
+    .await
 }
 
 /// Core ingestion logic: parse wiki, chunk, embed, store.
@@ -54,7 +62,8 @@ pub async fn ingest_wiki(
     wiki_path: &str,
     wiki_base_url: &str,
     http: &HttpClient,
-    ollama_url: &str,
+    base_url: &str,
+    api_key: &str,
     embedding_model: &str,
     db: &std::sync::Mutex<rusqlite::Connection>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -74,27 +83,18 @@ pub async fn ingest_wiki(
         let hash = content_hash(&chunk.content);
         all_hashes.push(hash.clone());
 
-        // Check if this chunk already exists with same hash
+        // Check if this chunk already exists with the same hash AND was
+        // embedded by the current model — a model switch re-embeds everything.
         let existing = {
             let conn = db.lock().unwrap();
-            if let Some(ref section) = chunk.section {
-                conn.query_row(
-                    "SELECT content_hash FROM wiki_chunks WHERE source_file = ?1 AND section = ?2",
-                    rusqlite::params![chunk.source_file, section],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-            } else {
-                conn.query_row(
-                    "SELECT content_hash FROM wiki_chunks WHERE source_file = ?1 AND section IS NULL",
-                    rusqlite::params![chunk.source_file],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-            }
+            db::get_chunk_meta(&conn, &chunk.source_file, chunk.section.as_deref())
         };
 
-        if existing.as_deref() != Some(&hash) {
+        let unchanged = existing
+            .as_ref()
+            .is_some_and(|(h, m)| h == &hash && m.as_deref() == Some(embedding_model));
+
+        if !unchanged {
             needs_embedding.push((i, hash));
         }
     }
@@ -122,11 +122,11 @@ pub async fn ingest_wiki(
             info!(
                 "Embedding batch {}/{}...",
                 batch_start / batch_size + 1,
-                (texts.len() + batch_size - 1) / batch_size
+                texts.len().div_ceil(batch_size)
             );
 
             let embeddings =
-                together::embed_texts(http, ollama_url, embedding_model, batch).await?;
+                inference::embed_texts(http, base_url, api_key, embedding_model, batch).await?;
             all_embeddings.extend(embeddings);
         }
 
@@ -144,6 +144,7 @@ pub async fn ingest_wiki(
                 &chunk.source_url,
                 &chunk.content,
                 hash,
+                embedding_model,
                 &all_embeddings[j],
             );
         }

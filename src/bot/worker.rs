@@ -1,8 +1,8 @@
 use crate::config::{AppState, AppStateKey};
 use crate::db;
 use crate::rag::query::{self, RagResult};
-use redis::streams::{StreamReadOptions, StreamReadReply};
 use redis::AsyncCommands;
+use redis::streams::{StreamReadOptions, StreamReadReply};
 use serenity::model::id::ChannelId;
 use serenity::prelude::*;
 use std::collections::HashMap;
@@ -45,17 +45,14 @@ pub async fn worker_loop(ctx: Context) {
         .block(5000);
 
     loop {
-        let result: Result<StreamReadReply, _> =
-            conn.xread_options(&[STREAM], &[">"], &opts).await;
+        let result: Result<StreamReadReply, _> = conn.xread_options(&[STREAM], &[">"], &opts).await;
 
         match result {
             Ok(reply) => {
                 for key in reply.keys {
                     for stream_id in key.ids {
                         let id = stream_id.id.clone();
-                        if let Err(e) =
-                            process_message(&ctx, &state, &stream_id.map).await
-                        {
+                        if let Err(e) = process_message(&ctx, &state, &stream_id.map).await {
                             error!("Processing {id}: {e}");
                         }
                         let _: Result<(), _> = redis::cmd("XACK")
@@ -82,9 +79,7 @@ async fn process_message(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let get_str = |k: &str| -> String {
         match fields.get(k) {
-            Some(redis::Value::BulkString(bytes)) => {
-                String::from_utf8_lossy(bytes).to_string()
-            }
+            Some(redis::Value::BulkString(bytes)) => String::from_utf8_lossy(bytes).to_string(),
             Some(redis::Value::SimpleString(s)) => s.clone(),
             _ => String::new(),
         }
@@ -94,29 +89,68 @@ async fn process_message(
     let author_id: u64 = get_str("author_id").parse().unwrap_or(0);
     let channel_id: u64 = get_str("channel_id").parse().unwrap_or(0);
     let message_id: u64 = get_str("message_id").parse().unwrap_or(0);
-    let mentioned = get_str("mentioned") == "1";
+    let trigger = get_str("trigger");
     let owner_pinged = get_str("owner_pinged") == "1";
     let guild_id: Option<u64> = get_str("guild_id").parse().ok().filter(|&id: &u64| id != 0);
 
     if author_id == 0 || channel_id == 0 {
         return Ok(());
     }
-
-    if !mentioned && state.is_on_cooldown(author_id) {
-        info!("User {author_id} on cooldown, skipping");
+    // Skip legacy/unknown entries (e.g. pre-deploy stream backlog).
+    if !matches!(trigger.as_str(), "mention" | "reaction" | "owner_ping") {
         return Ok(());
     }
 
     let chan = ChannelId::new(channel_id);
     let msg_id = serenity::model::id::MessageId::new(message_id);
 
-    // Always react on mention
-    if mentioned {
-        if let Some(emoji) = state.reaction_type() {
-            if let Err(e) = ctx.http.create_reaction(chan, msg_id, &emoji).await {
-                warn!("Failed to add reaction: {e}");
-            }
-        }
+    // Owner-ping protection is independent of answering.
+    if owner_pinged {
+        info!("Owner pinged by user {author_id} — timing out and sending warning");
+        timeout_user(ctx, state, author_id, guild_id).await;
+    }
+    if trigger == "owner_ping" {
+        chan.send_message(
+            &ctx.http,
+            serenity::builder::CreateMessage::new()
+                .content(&state.owner_ping_message)
+                .reference_message((chan, msg_id)),
+        )
+        .await?;
+        db::insert_rag_log(
+            &state.db,
+            author_id,
+            channel_id,
+            message_id,
+            guild_id,
+            &content,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            "owner_ping",
+        );
+        return Ok(());
+    }
+
+    // ── Explicit summon (mention or reaction) from here on ──
+    if state.is_on_cooldown(author_id) {
+        info!("User {author_id} on cooldown, skipping");
+        return Ok(());
+    }
+
+    let mentioned = trigger == "mention";
+
+    // Ack a mention with the emoji; reaction summons already carry it.
+    if mentioned
+        && let Some(emoji) = state.reaction_type()
+        && let Err(e) = ctx.http.create_reaction(chan, msg_id, &emoji).await
+    {
+        warn!("Failed to add reaction: {e}");
     }
 
     // Strip Discord mention tags for cleaner input
@@ -126,28 +160,20 @@ async fn process_message(
         let re2 = regex_lite::Regex::new(r"@\S+").unwrap();
         re2.replace_all(&stripped, "").trim().to_string()
     };
-
-    // ── Owner ping: ALWAYS timeout + send message, regardless of RAG ──
-    if owner_pinged {
-        info!("Owner pinged by user {author_id} — timing out and sending warning");
-        timeout_user(ctx, state, author_id, guild_id).await;
+    if clean_content.is_empty() {
+        return Ok(());
     }
 
-    info!("RAG query: \"{}\"", &clean_content[..clean_content.len().min(80)]);
+    let query_preview: String = clean_content.chars().take(80).collect();
+    info!("RAG query: \"{query_preview}\"");
 
-    // Run the RAG pipeline
-    let rag_result = query::answer_question(state, &clean_content, mentioned).await;
-
-    match rag_result {
+    match query::answer_question(state, &clean_content).await {
         Ok(RagResult::Answer {
             message,
-            confidence,
             sources,
-            raw_response,
             top_similarity,
             chunks_retrieved,
         }) => {
-            // Build reply
             let mut reply = message.clone();
             if !sources.is_empty() {
                 reply.push_str(&format!("\n\n{sources}"));
@@ -156,7 +182,6 @@ async fn process_message(
                 reply.push_str(&format!("\n\n{}", state.owner_ping_message));
             }
 
-            // Send reply
             chan.send_message(
                 &ctx.http,
                 serenity::builder::CreateMessage::new()
@@ -166,16 +191,6 @@ async fn process_message(
             .await?;
             state.set_cooldown(author_id);
 
-            // React if not already reacted via mention
-            if !mentioned {
-                if let Some(emoji) = state.reaction_type() {
-                    if let Err(e) = ctx.http.create_reaction(chan, msg_id, &emoji).await {
-                        warn!("Failed to add reaction: {e}");
-                    }
-                }
-            }
-
-            // Log
             db::insert_rag_log(
                 &state.db,
                 author_id,
@@ -187,10 +202,9 @@ async fn process_message(
                 owner_pinged,
                 Some(top_similarity),
                 Some(chunks_retrieved),
-                Some(confidence),
                 Some(true),
                 Some(&message),
-                Some(&raw_response),
+                None,
                 true,
                 "responded",
             );
@@ -199,12 +213,10 @@ async fn process_message(
             gate_reason,
             top_similarity,
             chunks_retrieved,
-            llm_confidence,
-            llm_response_intent,
-            llm_message,
-            llm_raw_response,
+            gate_answerable,
         }) => {
-            // If owner was pinged but RAG had no answer, still send the ping warning
+            // Summoned but unable to answer → stay silent.
+            // The owner-ping warning still applies.
             if owner_pinged {
                 chan.send_message(
                     &ctx.http,
@@ -213,18 +225,8 @@ async fn process_message(
                         .reference_message((chan, msg_id)),
                 )
                 .await?;
-            } else if mentioned {
-                // Bot was @mentioned but no relevant answer
-                chan.send_message(
-                    &ctx.http,
-                    serenity::builder::CreateMessage::new()
-                        .content("I'm not sure about that one! Maybe someone else can help, or try rephrasing your question.")
-                        .reference_message((chan, msg_id)),
-                )
-                .await?;
             }
 
-            // Log
             db::insert_rag_log(
                 &state.db,
                 author_id,
@@ -236,29 +238,16 @@ async fn process_message(
                 owner_pinged,
                 top_similarity,
                 chunks_retrieved,
-                llm_confidence,
-                llm_response_intent,
-                llm_message.as_deref(),
-                llm_raw_response.as_deref(),
-                mentioned, // responded = true only if mentioned (sent fallback)
+                gate_answerable,
+                None,
+                None,
+                owner_pinged,
                 &gate_reason,
             );
         }
         Err(e) => {
+            // Unable to answer → silence, just log.
             error!("RAG pipeline error: {e}");
-            if mentioned {
-                chan.send_message(
-                    &ctx.http,
-                    serenity::builder::CreateMessage::new()
-                        .content(
-                            "Hmm, I'm having trouble thinking right now. Try again in a moment!",
-                        )
-                        .reference_message((chan, msg_id)),
-                )
-                .await?;
-            }
-
-            // Log the error
             db::insert_rag_log(
                 &state.db,
                 author_id,
@@ -272,9 +261,8 @@ async fn process_message(
                 None,
                 None,
                 None,
-                None,
                 Some(&e.to_string()),
-                mentioned,
+                false,
                 "error",
             );
         }
@@ -286,8 +274,8 @@ async fn process_message(
 async fn timeout_user(ctx: &Context, state: &AppState, author_id: u64, guild_id: Option<u64>) {
     if let Some(gid) = guild_id {
         info!("Owner ping + question detected — timing out user {author_id}");
-        let timeout_until = chrono::Utc::now()
-            + chrono::Duration::seconds(state.owner_ping_timeout_secs as i64);
+        let timeout_until =
+            chrono::Utc::now() + chrono::Duration::seconds(state.owner_ping_timeout_secs as i64);
 
         let builder = serenity::builder::EditMember::new()
             .disable_communication_until(timeout_until.to_rfc3339());

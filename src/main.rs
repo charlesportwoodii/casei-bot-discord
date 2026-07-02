@@ -1,8 +1,8 @@
 mod bot;
 mod config;
 mod db;
+mod inference;
 mod rag;
-mod together;
 mod wiki;
 
 use clap::Parser;
