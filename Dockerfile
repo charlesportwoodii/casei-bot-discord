@@ -11,7 +11,7 @@ RUN cargo build --release --target x86_64-unknown-linux-musl
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates git
 
 COPY --from=builder /app/target/x86_64-unknown-linux-musl/release/casei /usr/local/bin/casei
 

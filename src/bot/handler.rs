@@ -166,6 +166,13 @@ async fn enqueue_message(
         .guild_id
         .map(|g| g.get().to_string())
         .unwrap_or_default();
+    // If the summon is a Discord reply, carry the replied-to message along
+    // so a bare "@casei" reply still has a question to answer.
+    let (ref_author, ref_content) = msg
+        .referenced_message
+        .as_deref()
+        .map(|m| (m.author.name.clone(), m.content.clone()))
+        .unwrap_or_default();
     redis::cmd("XADD")
         .arg(STREAM)
         .arg("MAXLEN")
@@ -174,6 +181,10 @@ async fn enqueue_message(
         .arg("*")
         .arg("content")
         .arg(&msg.content)
+        .arg("ref_author")
+        .arg(ref_author)
+        .arg("ref_content")
+        .arg(ref_content)
         .arg("author_id")
         .arg(msg.author.id.get().to_string())
         .arg("channel_id")

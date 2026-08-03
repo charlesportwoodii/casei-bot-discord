@@ -15,61 +15,71 @@ pub async fn run_ingest(
         std::env::var("EMBEDDING_MODEL").unwrap_or_else(|_| "qwen3-embedding-0.6b".into());
     let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "data/casei.db".into());
     let wiki_base_url = std::env::var("WIKI_BASE_URL")
-        .unwrap_or_else(|_| "https://github.com/Alaydriem/bedrock-voice-chat/wiki".into());
+        .unwrap_or_else(|_| "https://www.bedrockvoicechat.com/wiki".into());
+    let repo_url = std::env::var("WIKI_REPO_URL")
+        .unwrap_or_else(|_| "https://github.com/Alaydriem/bedrock-voice-chat.git".into());
+    let repo_branch = std::env::var("WIKI_REPO_BRANCH").unwrap_or_else(|_| "gh-pages-src".into());
+    let content_subdir =
+        std::env::var("WIKI_CONTENT_SUBDIR").unwrap_or_else(|_| "src/content/docs/wiki".into());
+    let min_chars: usize = std::env::var("WIKI_CHUNK_MIN_CHARS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400);
+    let max_chars: usize = std::env::var("WIKI_CHUNK_MAX_CHARS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1800);
 
     // Ensure data dir
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
         std::fs::create_dir_all(parent).ok();
     }
 
-    // Git pull
-    if !no_pull {
-        info!("Pulling wiki repo...");
-        let output = tokio::process::Command::new("git")
-            .args(["pull", "--ff-only"])
-            .current_dir(wiki_path)
-            .output()
-            .await;
-        match output {
-            Ok(o) => {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                info!("Git pull: {}", stdout.trim());
-            }
-            Err(e) => {
-                error!("Git pull failed: {e}");
-            }
-        }
+    if !no_pull
+        && let Err(e) = crate::rag::sync::sync_wiki_repo(&repo_url, &repo_branch, wiki_path).await
+    {
+        error!("Wiki sync failed (continuing with what is on disk): {e}");
     }
+
+    let content_root = format!("{}/{}", wiki_path.trim_end_matches('/'), content_subdir);
 
     let db_conn = db::init_db(&db_path);
     let db = std::sync::Mutex::new(db_conn);
     let http = HttpClient::new();
 
     ingest_wiki(
-        wiki_path,
+        &content_root,
         &wiki_base_url,
         &http,
         &base_url,
         &api_key,
         &embedding_model,
+        min_chars,
+        max_chars,
         &db,
     )
     .await
 }
 
 /// Core ingestion logic: parse wiki, chunk, embed, store.
+#[allow(clippy::too_many_arguments)]
 pub async fn ingest_wiki(
-    wiki_path: &str,
+    content_root: &str,
     wiki_base_url: &str,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
     embedding_model: &str,
+    min_chars: usize,
+    max_chars: usize,
     db: &std::sync::Mutex<rusqlite::Connection>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let chunks = wiki::parse_wiki_dir(wiki_path, wiki_base_url);
+    let chunks = wiki::parse_wiki_dir(content_root, wiki_base_url, min_chars, max_chars);
     if chunks.is_empty() {
-        info!("No wiki chunks found, nothing to ingest");
+        error!(
+            "Wiki ingestion parsed ZERO chunks from '{content_root}' — leaving existing \
+             chunks untouched. Check WIKI_CONTENT_SUBDIR and that the clone succeeded."
+        );
         return Ok(());
     }
 
@@ -139,7 +149,7 @@ pub async fn ingest_wiki(
                 &chunk.page_title,
                 chunk.section.as_deref(),
                 chunk.topic.as_deref(),
-                &chunk.see_also_json,
+                chunk.description.as_deref(),
                 &chunk.source_file,
                 &chunk.source_url,
                 &chunk.content,

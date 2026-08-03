@@ -50,6 +50,10 @@ dotenvy = "0.15"
 # Content hashing
 sha2 = "0.10"
 
+[dev-dependencies]
+# Scratch directories for wiki-parser tests
+tempfile = "3"
+
 [profile.release]
 opt-level = "z"
 lto = true

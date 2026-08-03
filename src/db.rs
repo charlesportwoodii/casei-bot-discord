@@ -9,7 +9,7 @@ pub fn init_db(path: &str) -> Connection {
             page_title TEXT NOT NULL,
             section TEXT,
             topic TEXT,
-            see_also_json TEXT NOT NULL DEFAULT '[]',
+            description TEXT,
             source_file TEXT NOT NULL,
             source_url TEXT NOT NULL,
             content TEXT NOT NULL,
@@ -39,6 +39,38 @@ pub fn init_db(path: &str) -> Connection {
         );",
     )
     .expect("Failed to init DB schema");
+
+    // Hard cutover from the flat GitHub wiki: see_also is gone. wiki_chunks is
+    // a derived cache and a full re-embed costs ~$0.001, so recreate rather
+    // than migrate. rag_log is deliberately untouched — it is the cost baseline.
+    let has_legacy_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('wiki_chunks') WHERE name = 'see_also_json'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if has_legacy_col {
+        tracing::warn!("Legacy wiki_chunks schema detected — recreating for the Astro wiki");
+        conn.execute_batch(
+            "DROP TABLE wiki_chunks;
+             CREATE TABLE wiki_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                page_title TEXT NOT NULL,
+                section TEXT,
+                topic TEXT,
+                description TEXT,
+                source_file TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                embedding BLOB,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )
+        .expect("Failed to recreate wiki_chunks");
+    }
 
     // Migration: track which model produced each embedding so a model
     // change triggers a full re-embed (vectors across models aren't comparable).
@@ -87,10 +119,12 @@ pub fn get_chunk_meta(
 }
 
 #[derive(Debug, Clone)]
+/// A chunk as read back for retrieval. `description` is deliberately absent:
+/// it is an ingest-time input to the embedding text, not something the query
+/// path consumes.
 pub struct ChunkRow {
     pub page_title: String,
     pub section: Option<String>,
-    pub see_also_json: String,
     pub source_url: String,
     pub content: String,
     pub embedding: Vec<f32>,
@@ -101,14 +135,14 @@ pub fn load_all_chunks(db: &std::sync::Mutex<Connection>) -> Vec<ChunkRow> {
     let conn = db.lock().unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT page_title, section, see_also_json, source_url, content, embedding
+            "SELECT page_title, section, source_url, content, embedding
              FROM wiki_chunks WHERE embedding IS NOT NULL",
         )
         .expect("Failed to prepare chunk query");
 
     let rows = stmt
         .query_map([], |row| {
-            let blob: Vec<u8> = row.get(5)?;
+            let blob: Vec<u8> = row.get(4)?;
             let embedding = blob
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -116,9 +150,8 @@ pub fn load_all_chunks(db: &std::sync::Mutex<Connection>) -> Vec<ChunkRow> {
             Ok(ChunkRow {
                 page_title: row.get(0)?,
                 section: row.get(1)?,
-                see_also_json: row.get(2)?,
-                source_url: row.get(3)?,
-                content: row.get(4)?,
+                source_url: row.get(2)?,
+                content: row.get(3)?,
                 embedding,
             })
         })
@@ -164,7 +197,7 @@ pub fn upsert_chunk(
     page_title: &str,
     section: Option<&str>,
     topic: Option<&str>,
-    see_also_json: &str,
+    description: Option<&str>,
     source_file: &str,
     source_url: &str,
     content: &str,
@@ -206,13 +239,13 @@ pub fn upsert_chunk(
         }
 
         conn.execute(
-            "UPDATE wiki_chunks SET page_title=?1, topic=?2, see_also_json=?3,
+            "UPDATE wiki_chunks SET page_title=?1, topic=?2, description=?3,
              source_url=?4, content=?5, content_hash=?6, embedding=?7,
              embedding_model=?8, updated_at=datetime('now') WHERE id=?9",
             rusqlite::params![
                 page_title,
                 topic,
-                see_also_json,
+                description,
                 source_url,
                 content,
                 content_hash,
@@ -229,13 +262,13 @@ pub fn upsert_chunk(
     } else {
         conn.execute(
             "INSERT INTO wiki_chunks
-             (page_title, section, topic, see_also_json, source_file, source_url, content, content_hash, embedding, embedding_model)
+             (page_title, section, topic, description, source_file, source_url, content, content_hash, embedding, embedding_model)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 page_title,
                 section,
                 topic,
-                see_also_json,
+                description,
                 source_file,
                 source_url,
                 content,
@@ -318,5 +351,93 @@ pub fn insert_rag_log(
         ],
     ) {
         error!("Failed to insert rag_log: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            rusqlite::params![table, col],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    #[test]
+    fn legacy_schema_is_rebuilt_and_rag_log_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let p = path.to_str().unwrap();
+
+        // Stand up the OLD schema with a row in each table.
+        {
+            let conn = Connection::open(p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE wiki_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    page_title TEXT NOT NULL, section TEXT, topic TEXT,
+                    see_also_json TEXT NOT NULL DEFAULT '[]',
+                    source_file TEXT NOT NULL, source_url TEXT NOT NULL,
+                    content TEXT NOT NULL, content_hash TEXT NOT NULL,
+                    embedding BLOB, updated_at TEXT);
+                 INSERT INTO wiki_chunks (page_title, source_file, source_url, content, content_hash)
+                    VALUES ('Old', 'Old-Page.md', 'http://x', 'c', 'h');
+                 CREATE TABLE rag_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    author_id TEXT NOT NULL, channel_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                    content TEXT NOT NULL, mentioned BOOLEAN NOT NULL DEFAULT 0,
+                    owner_pinged BOOLEAN NOT NULL DEFAULT 0, responded BOOLEAN NOT NULL DEFAULT 0,
+                    created_at TEXT);
+                 INSERT INTO rag_log (author_id, channel_id, message_id, content)
+                    VALUES ('1','2','3','hi');",
+            )
+            .unwrap();
+        }
+
+        let conn = init_db(p);
+
+        assert!(
+            !has_column(&conn, "wiki_chunks", "see_also_json"),
+            "legacy column gone"
+        );
+        assert!(
+            has_column(&conn, "wiki_chunks", "description"),
+            "description added"
+        );
+        let chunks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wiki_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chunks, 0, "chunks are rebuilt from scratch");
+        let logs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rag_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(logs, 1, "rag_log must never be dropped");
+    }
+
+    #[test]
+    fn current_schema_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let p = path.to_str().unwrap();
+
+        {
+            let conn = init_db(p);
+            conn.execute(
+                "INSERT INTO wiki_chunks (page_title, source_file, source_url, content, content_hash)
+                 VALUES ('New', 'player/groups.md', 'http://x', 'c', 'h')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = init_db(p);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wiki_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "a second init must not wipe current-schema rows");
     }
 }

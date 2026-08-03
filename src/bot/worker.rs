@@ -86,6 +86,8 @@ async fn process_message(
     };
 
     let content = get_str("content");
+    let ref_author = get_str("ref_author");
+    let ref_content = get_str("ref_content");
     let author_id: u64 = get_str("author_id").parse().unwrap_or(0);
     let channel_id: u64 = get_str("channel_id").parse().unwrap_or(0);
     let message_id: u64 = get_str("message_id").parse().unwrap_or(0);
@@ -153,21 +155,40 @@ async fn process_message(
         warn!("Failed to add reaction: {e}");
     }
 
-    // Strip Discord mention tags for cleaner input
-    let clean_content = {
-        let re = regex_lite::Regex::new(r"<[@#][!&]?\d+>").unwrap();
-        let stripped = re.replace_all(&content, "");
-        let re2 = regex_lite::Regex::new(r"@\S+").unwrap();
-        re2.replace_all(&stripped, "").trim().to_string()
+    let clean_content = strip_mentions(&content);
+    let ref_content_clean = strip_mentions(&ref_content);
+
+    // A bare "@casei" reply carries no text of its own — the question is
+    // the message being replied to.
+    let question = if clean_content.is_empty() {
+        ref_content_clean.clone()
+    } else {
+        clean_content
     };
-    if clean_content.is_empty() {
+    if question.is_empty() {
         return Ok(());
     }
 
-    let query_preview: String = clean_content.chars().take(80).collect();
-    info!("RAG query: \"{query_preview}\"");
+    // Conversation context: the replied-to message plus, inside a thread,
+    // the recent thread history — so Casei knows what she's replying to.
+    let mut conversation = String::new();
+    if !ref_content_clean.is_empty() {
+        conversation.push_str(&format!(
+            "Message being replied to — {ref_author}: {ref_content_clean}\n"
+        ));
+    }
+    let thread_history = fetch_thread_context(ctx, chan, msg_id).await;
+    if !thread_history.is_empty() {
+        conversation.push_str(&format!("Recent thread conversation:\n{thread_history}"));
+    }
 
-    match query::answer_question(state, &clean_content).await {
+    let query_preview: String = question.chars().take(80).collect();
+    info!(
+        "RAG query: \"{query_preview}\" (conversation context: {} chars)",
+        conversation.chars().count()
+    );
+
+    match query::answer_question(state, &question, &conversation).await {
         Ok(RagResult::Answer {
             message,
             sources,
@@ -178,18 +199,21 @@ async fn process_message(
             if !sources.is_empty() {
                 reply.push_str(&format!("\n\n{sources}"));
             }
-            if owner_pinged {
-                reply.push_str(&format!("\n\n{}", state.owner_ping_message));
-            }
 
-            chan.send_message(
-                &ctx.http,
-                serenity::builder::CreateMessage::new()
-                    .content(&reply)
-                    .reference_message((chan, msg_id)),
-            )
-            .await?;
+            send_answer(ctx, chan, msg_id, &reply, &question).await?;
             state.set_cooldown(author_id);
+
+            // The moderation warning stays inline where the ping happened,
+            // not buried inside the answer thread.
+            if owner_pinged {
+                chan.send_message(
+                    &ctx.http,
+                    serenity::builder::CreateMessage::new()
+                        .content(&state.owner_ping_message)
+                        .reference_message((chan, msg_id)),
+                )
+                .await?;
+            }
 
             db::insert_rag_log(
                 &state.db,
@@ -268,6 +292,122 @@ async fn process_message(
         }
     }
 
+    Ok(())
+}
+
+/// Strip Discord mention tags (and loose @handles) for cleaner LLM input.
+fn strip_mentions(text: &str) -> String {
+    let re = regex_lite::Regex::new(r"<[@#][!&]?\d+>").unwrap();
+    let stripped = re.replace_all(text, "");
+    let re2 = regex_lite::Regex::new(r"@\S+").unwrap();
+    re2.replace_all(&stripped, "").trim().to_string()
+}
+
+/// If the channel is a thread, return recent messages before the summon
+/// (oldest first, capped) so Casei knows what the thread is about.
+/// Returns an empty string for regular channels or on any fetch failure.
+async fn fetch_thread_context(
+    ctx: &Context,
+    chan: ChannelId,
+    before: serenity::model::id::MessageId,
+) -> String {
+    let is_thread = match chan.to_channel(&ctx.http).await {
+        Ok(serenity::model::channel::Channel::Guild(gc)) => gc.thread_metadata.is_some(),
+        Ok(_) => false,
+        Err(e) => {
+            warn!("Failed to resolve channel {}: {e}", chan.get());
+            false
+        }
+    };
+    if !is_thread {
+        return String::new();
+    }
+
+    let messages = match chan
+        .messages(
+            &ctx.http,
+            serenity::builder::GetMessages::new()
+                .before(before)
+                .limit(10),
+        )
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("Failed to fetch thread history: {e}");
+            return String::new();
+        }
+    };
+
+    // messages() returns newest first; keep the most recent lines within a
+    // character budget, then restore chronological order.
+    // Sent to both the answerability stage and generation, so this budget is
+    // paid twice per summon. Enough to disambiguate a follow-up, no more.
+    const MAX_CONTEXT_CHARS: usize = 1200;
+    let mut total = 0usize;
+    let mut kept: Vec<String> = Vec::new();
+    for m in &messages {
+        let text = strip_mentions(&m.content);
+        if text.is_empty() {
+            continue;
+        }
+        let line = format!("{}: {}", m.author.name, text);
+        total += line.chars().count() + 1;
+        if total > MAX_CONTEXT_CHARS {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// Post the answer in a public thread hanging off the summoned message,
+/// falling back to an inline reply when a thread can't be created (the
+/// message already lives inside a thread, or the bot lacks thread perms).
+async fn send_answer(
+    ctx: &Context,
+    chan: ChannelId,
+    msg_id: serenity::model::id::MessageId,
+    reply: &str,
+    question: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Discord caps thread names at 100 chars.
+    let mut name: String = question.chars().take(90).collect();
+    if name.trim().is_empty() {
+        name = "Casei answer".to_string();
+    }
+
+    let thread = chan
+        .create_thread_from_message(
+            &ctx.http,
+            msg_id,
+            serenity::builder::CreateThread::new(name)
+                .auto_archive_duration(serenity::model::channel::AutoArchiveDuration::OneDay),
+        )
+        .await;
+
+    match thread {
+        Ok(thread) => {
+            thread
+                .id
+                .send_message(
+                    &ctx.http,
+                    serenity::builder::CreateMessage::new().content(reply),
+                )
+                .await?;
+        }
+        Err(e) => {
+            warn!("Thread creation failed, replying inline: {e}");
+            chan.send_message(
+                &ctx.http,
+                serenity::builder::CreateMessage::new()
+                    .content(reply)
+                    .reference_message((chan, msg_id)),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 

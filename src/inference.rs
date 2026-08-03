@@ -46,11 +46,17 @@ struct ToolCallFunction {
     arguments: String,
 }
 
-/// The gate model's decision, produced via a forced tool call.
+/// Stage 1: is this a question at all? Judged without wiki context, which is
+/// what makes it cheap and what makes `not_a_question` a clean signal.
 /// No message field exists — the gate is structurally unable to write a reply.
 #[derive(Debug, Deserialize)]
-pub struct GateDecision {
+pub struct IntentDecision {
     pub is_question: bool,
+}
+
+/// Stage 2: does the supplied context actually answer it?
+#[derive(Debug, Deserialize)]
+pub struct AnswerabilityDecision {
     pub answerable_from_context: bool,
 }
 
@@ -166,16 +172,32 @@ pub async fn chat_completion(
     Ok(content)
 }
 
-/// Gate call: booleans only, via a forced tool call. The schema has no
-/// message field, so the gate cannot produce a reply even if it wants to.
-pub async fn gate_check(
+fn parse_tool_arguments<T: serde::de::DeserializeOwned>(
+    chat: &ChatResponse,
+) -> Result<T, BoxError> {
+    let args = chat
+        .choices
+        .first()
+        .and_then(|c| c.message.tool_calls.first())
+        .map(|t| t.function.arguments.as_str())
+        .ok_or("gate model returned no tool call")?;
+    Ok(serde_json::from_str(args)?)
+}
+
+/// One forced tool call. The schema given here has no message field, so the
+/// model is structurally unable to write a reply even if it tries.
+#[allow(clippy::too_many_arguments)]
+async fn forced_tool_call<T: serde::de::DeserializeOwned>(
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
     model: &str,
     system_prompt: &str,
     user_message: &str,
-) -> Result<GateDecision, BoxError> {
+    tool_name: &str,
+    properties: serde_json::Value,
+    required: &[&str],
+) -> Result<T, BoxError> {
     let body = serde_json::json!({
         "model": model,
         "messages": [
@@ -185,27 +207,18 @@ pub async fn gate_check(
         "tools": [{
             "type": "function",
             "function": {
-                "name": "gate_decision",
-                "description": "Report whether the bot should answer this Discord message.",
+                "name": tool_name,
+                "description": "Report a gate decision about a Discord message.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "is_question": {
-                            "type": "boolean",
-                            "description": "True only if the message asks a factual question about Bedrock Voice Chat."
-                        },
-                        "answerable_from_context": {
-                            "type": "boolean",
-                            "description": "True only if the provided context contains a specific, direct answer to the question."
-                        }
-                    },
-                    "required": ["is_question", "answerable_from_context"],
+                    "properties": properties,
+                    "required": required,
                     "additionalProperties": false
                 }
             }
         }],
-        "tool_choice": {"type": "function", "function": {"name": "gate_decision"}},
-        "max_tokens": 100,
+        "tool_choice": {"type": "function", "function": {"name": tool_name}},
+        "max_tokens": 50,
         "temperature": 0,
     });
 
@@ -219,22 +232,67 @@ pub async fn gate_check(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("DO gate API error {status}: {body}").into());
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("DO gate API error ({tool_name}) {status}: {text}").into());
     }
 
-    let chat: ChatResponse = resp.json().await?;
-    parse_gate_decision(&chat)
+    parse_tool_arguments(&resp.json::<ChatResponse>().await?)
 }
 
-fn parse_gate_decision(chat: &ChatResponse) -> Result<GateDecision, BoxError> {
-    let args = chat
-        .choices
-        .first()
-        .and_then(|c| c.message.tool_calls.first())
-        .map(|t| t.function.arguments.as_str())
-        .ok_or("gate model returned no tool call")?;
-    Ok(serde_json::from_str(args)?)
+/// Stage 1 gate: is this a factual question? No wiki context is supplied.
+pub async fn intent_check(
+    http: &HttpClient,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_message: &str,
+) -> Result<IntentDecision, BoxError> {
+    forced_tool_call(
+        http,
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        user_message,
+        "intent_decision",
+        serde_json::json!({
+            "is_question": {
+                "type": "boolean",
+                "description": "True only if the message asks a factual question about Bedrock Voice Chat."
+            }
+        }),
+        &["is_question"],
+    )
+    .await
+}
+
+/// Stage 2 gate: does the supplied context contain a direct answer?
+pub async fn answerability_check(
+    http: &HttpClient,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_message: &str,
+) -> Result<AnswerabilityDecision, BoxError> {
+    forced_tool_call(
+        http,
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        user_message,
+        "answerability_decision",
+        serde_json::json!({
+            "answerable_from_context": {
+                "type": "boolean",
+                "description": "True only if the provided context contains a specific, direct answer."
+            }
+        }),
+        &["answerable_from_context"],
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -242,34 +300,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_gate_tool_call() {
-        let raw = r#"{
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {
-                            "name": "gate_decision",
-                            "arguments": "{\"is_question\": true, \"answerable_from_context\": false}"
-                        }
-                    }]
-                }
-            }]
-        }"#;
+    fn parses_intent_tool_call() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"c1","type":"function","function":{
+            "name":"intent_decision","arguments":"{\"is_question\": true}"}}]}}]}"#;
         let chat: ChatResponse = serde_json::from_str(raw).unwrap();
-        let gate = parse_gate_decision(&chat).unwrap();
-        assert!(gate.is_question);
-        assert!(!gate.answerable_from_context);
+        let d: IntentDecision = parse_tool_arguments(&chat).unwrap();
+        assert!(d.is_question);
+    }
+
+    #[test]
+    fn parses_answerability_tool_call() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"c1","type":"function","function":{
+            "name":"answerability_decision","arguments":"{\"answerable_from_context\": false}"}}]}}]}"#;
+        let chat: ChatResponse = serde_json::from_str(raw).unwrap();
+        let d: AnswerabilityDecision = parse_tool_arguments(&chat).unwrap();
+        assert!(!d.answerable_from_context);
     }
 
     #[test]
     fn errors_when_no_tool_call() {
         let raw = r#"{"choices": [{"message": {"role": "assistant", "content": "hello"}}]}"#;
         let chat: ChatResponse = serde_json::from_str(raw).unwrap();
-        assert!(parse_gate_decision(&chat).is_err());
+        assert!(parse_tool_arguments::<IntentDecision>(&chat).is_err());
     }
 
     #[test]

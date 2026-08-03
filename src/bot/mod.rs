@@ -9,15 +9,27 @@ use tracing::{error, info};
 pub async fn run() {
     let state = config::build_state().await;
 
-    // Run startup ingestion
+    // Run startup ingestion. Sync first so a fresh container clones before its
+    // first parse instead of logging zero chunks.
     info!("Running startup wiki ingestion...");
-    if let Err(e) = crate::rag::ingest::ingest_wiki(
+    if let Err(e) = crate::rag::sync::sync_wiki_repo(
+        &state.wiki_repo_url,
+        &state.wiki_repo_branch,
         &state.wiki_path,
+    )
+    .await
+    {
+        error!("Startup wiki sync failed (continuing with existing data): {e}");
+    }
+    if let Err(e) = crate::rag::ingest::ingest_wiki(
+        &state.wiki_content_path(),
         &state.wiki_base_url,
         &state.http,
         &state.do_base_url,
         &state.do_api_key,
         &state.embedding_model,
+        state.wiki_chunk_min_chars,
+        state.wiki_chunk_max_chars,
         &state.db,
     )
     .await
@@ -72,29 +84,26 @@ async fn periodic_ingest(state: Arc<config::AppState>) {
         interval.tick().await;
         info!("Periodic wiki ingestion check...");
 
-        // Git pull
-        let pull_result = tokio::process::Command::new("git")
-            .args(["pull", "--ff-only"])
-            .current_dir(&state.wiki_path)
-            .output()
-            .await;
-        match pull_result {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                info!("Wiki git pull: {}", stdout.trim());
-            }
-            Err(e) => {
-                error!("Wiki git pull failed: {e}");
-            }
+        // Sync failure degrades to a stale wiki, never an empty one.
+        if let Err(e) = crate::rag::sync::sync_wiki_repo(
+            &state.wiki_repo_url,
+            &state.wiki_repo_branch,
+            &state.wiki_path,
+        )
+        .await
+        {
+            error!("Wiki sync failed (continuing with existing data): {e}");
         }
 
         if let Err(e) = crate::rag::ingest::ingest_wiki(
-            &state.wiki_path,
+            &state.wiki_content_path(),
             &state.wiki_base_url,
             &state.http,
             &state.do_base_url,
             &state.do_api_key,
             &state.embedding_model,
+            state.wiki_chunk_min_chars,
+            state.wiki_chunk_max_chars,
             &state.db,
         )
         .await

@@ -1,7 +1,6 @@
 use crate::config::AppState;
 use crate::db::{self, ChunkRow};
 use crate::inference;
-use crate::wiki::SeeAlso;
 use std::collections::HashSet;
 use tracing::info;
 
@@ -23,6 +22,7 @@ pub enum RagResult {
 pub async fn answer_question(
     state: &AppState,
     question: &str,
+    conversation: &str,
 ) -> Result<RagResult, Box<dyn std::error::Error + Send + Sync>> {
     // 1. Embed the question
     let query_embedding = inference::embed_single(
@@ -66,38 +66,68 @@ pub async fn answer_question(
         .collect();
     let context = build_context(&context_chunks);
 
-    // 5. Gate call: schema-constrained booleans, structurally unable to chat.
-    let gate_input = format!("{context}\n\nUser message: {question}");
-    let gate = inference::gate_check(
+    let conversation_block = if conversation.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{conversation}")
+    };
+
+    // 5a. Stage 1 — is this even a question? No wiki context, ~110 tokens.
+    let intent = inference::intent_check(
         &state.http,
         &state.do_base_url,
         &state.do_api_key,
         &state.gate_model,
-        &state.gate_prompt,
-        &gate_input,
+        &state.intent_prompt,
+        &build_intent_input(question, conversation),
     )
-    .await?;
-    info!(
-        "Gate: is_question={} answerable={}",
-        gate.is_question, gate.answerable_from_context
-    );
+    .await
+    .map_err(|e| format!("intent stage: {e}"))?;
+    info!("Gate stage 1: is_question={}", intent.is_question);
 
-    if !gate.is_question || !gate.answerable_from_context {
-        let reason = if !gate.is_question {
-            "not_a_question"
-        } else {
-            "not_answerable"
-        };
+    if !intent.is_question {
         return Ok(RagResult::NoResponse {
-            gate_reason: reason.to_string(),
+            gate_reason: "not_a_question".to_string(),
             top_similarity: Some(top_similarity),
             chunks_retrieved: Some(chunks_retrieved),
-            gate_answerable: Some(gate.answerable_from_context),
+            // Stage 2 never ran, so answerability is unknown, not false.
+            gate_answerable: None,
+        });
+    }
+
+    // 5b. Stage 2 — does the context answer it? Narrower than generation's view.
+    let gate_chunks = &context_chunks[..state.gate_context_chunks.min(context_chunks.len())];
+    let gate_input = format!(
+        "{}{conversation_block}\n\nUser message: {question}",
+        build_context(gate_chunks)
+    );
+    let answerability = inference::answerability_check(
+        &state.http,
+        &state.do_base_url,
+        &state.do_api_key,
+        &state.gate_model,
+        &state.answerability_prompt,
+        &gate_input,
+    )
+    .await
+    .map_err(|e| format!("answerability stage: {e}"))?;
+    info!(
+        "Gate stage 2: answerable={} ({} chunk(s))",
+        answerability.answerable_from_context,
+        gate_chunks.len()
+    );
+
+    if !answerability.answerable_from_context {
+        return Ok(RagResult::NoResponse {
+            gate_reason: "not_answerable".to_string(),
+            top_similarity: Some(top_similarity),
+            chunks_retrieved: Some(chunks_retrieved),
+            gate_answerable: Some(false),
         });
     }
 
     // 6. Generation: plain prose, nothing to parse.
-    let user_message = format!("{context}\n\nUser question: {question}");
+    let user_message = format!("{context}{conversation_block}\n\nUser question: {question}");
     let message = inference::chat_completion(
         &state.http,
         &state.do_base_url,
@@ -129,6 +159,16 @@ pub async fn answer_question(
     })
 }
 
+/// Stage 1's input: the question, plus conversation only to resolve what it
+/// refers to. Deliberately no wiki context — that is the whole point.
+fn build_intent_input(question: &str, conversation: &str) -> String {
+    if conversation.is_empty() {
+        format!("User message: {question}")
+    } else {
+        format!("{conversation}\n\nUser message: {question}")
+    }
+}
+
 fn build_context(chunks: &[&(ChunkRow, f32)]) -> String {
     let mut ctx = String::from("Context:");
     for (chunk, sim) in chunks {
@@ -141,23 +181,15 @@ fn build_context(chunks: &[&(ChunkRow, f32)]) -> String {
     ctx
 }
 
+/// Sources are page URLs only — see_also died with the GitHub wiki.
+/// Deduplicated per page, so three chunks from one page produce one line.
 fn format_source_links(chunks: &[&(ChunkRow, f32)]) -> String {
     let mut seen_urls = HashSet::new();
     let mut links = Vec::new();
 
     for (chunk, _) in chunks {
-        // Add see_also links
-        if let Ok(see_also) = serde_json::from_str::<Vec<SeeAlso>>(&chunk.see_also_json) {
-            for sa in see_also {
-                if seen_urls.insert(sa.url.clone()) {
-                    links.push(format!("  {}: <{}>", sa.label, sa.url));
-                }
-            }
-        }
-
-        // Add wiki source URL
         if seen_urls.insert(chunk.source_url.clone()) {
-            links.push(format!("  Wiki: <{}>", chunk.source_url));
+            links.push(format!("  {}: <{}>", chunk.page_title, chunk.source_url));
         }
     }
 
@@ -185,4 +217,73 @@ fn format_matched_chunks(results: &[(ChunkRow, f32)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::ChunkRow;
+
+    fn row(title: &str, url: &str) -> (ChunkRow, f32) {
+        (
+            ChunkRow {
+                page_title: title.into(),
+                section: None,
+                source_url: url.into(),
+                content: "c".into(),
+                embedding: vec![],
+            },
+            0.9,
+        )
+    }
+
+    #[test]
+    fn sources_are_page_urls_deduplicated_per_page() {
+        let a = row("Groups", "https://x/wiki/player/groups/");
+        let b = row("Groups", "https://x/wiki/player/groups/");
+        let c = row("Settings", "https://x/wiki/player/settings/");
+        let refs: Vec<&(ChunkRow, f32)> = vec![&a, &b, &c];
+
+        let out = format_source_links(&refs);
+
+        assert_eq!(
+            out.matches("groups/").count(),
+            1,
+            "three chunks, one page, one line"
+        );
+        assert!(out.contains("Groups: <https://x/wiki/player/groups/>"));
+        assert!(out.contains("Settings: <https://x/wiki/player/settings/>"));
+        assert!(!out.contains("see_also"));
+    }
+
+    #[test]
+    fn no_chunks_yields_no_footer() {
+        assert_eq!(format_source_links(&[]), "");
+    }
+
+    #[test]
+    fn gate_input_for_stage_one_carries_no_wiki_context() {
+        let input = build_intent_input(
+            "How do I join a group?",
+            "Recent thread conversation:\nbob: hi",
+        );
+        assert!(input.contains("How do I join a group?"));
+        assert!(
+            !input.contains("Context:"),
+            "stage 1 must never receive wiki context"
+        );
+    }
+
+    #[test]
+    fn stage_two_context_is_narrower_than_generation_context() {
+        let a = row("Groups", "https://x/wiki/player/groups/");
+        let b = row("Settings", "https://x/wiki/player/settings/");
+        let c = row("Docker", "https://x/wiki/server/docker/");
+        let all: Vec<&(ChunkRow, f32)> = vec![&a, &b, &c];
+
+        let gate_ctx = build_context(&all[..1]);
+        let gen_ctx = build_context(&all);
+        assert!(gate_ctx.len() < gen_ctx.len());
+        assert!(!gate_ctx.contains("Docker"));
+    }
 }
